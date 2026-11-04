@@ -510,12 +510,15 @@ struct tu_device
 #ifdef TU_HAS_WDDM
    struct tu_wddm_device wddm_device;
    struct mwd_callbacks wddm_callbacks;
+   struct mwd_callbacks_v2 wddm_callbacks_v2;
    void *wddm_runtime_owner;
+   uint32_t wddm_runtime_features;
    struct tu_wddm_context wddm_context;
    /* Serializes WDDM residency snapshots and BO destruction.  This must stay
     * distinct from submit_mutex because generic queue preparation can release
     * BOs while already holding submit_mutex. */
    mtx_t wddm_mutex;
+   struct tu_pageable_record *wddm_pageables;
    struct tu_bo **wddm_bos;
    uint32_t wddm_bo_count;
    uint32_t wddm_bo_capacity;
@@ -584,6 +587,9 @@ struct TU_TESS<chip_range(CHIP >= A8XX)> {
 struct tu_device_memory
 {
    struct vk_device_memory vk;
+#ifdef TU_HAS_WDDM
+   struct tu_pageable_record wddm_pageable;
+#endif
 
    uint64_t iova;
    uint64_t size;

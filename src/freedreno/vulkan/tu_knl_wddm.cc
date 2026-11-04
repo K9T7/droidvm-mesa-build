@@ -1491,13 +1491,19 @@ tu_wddm_runtime_device_open(struct tu_wddm_runtime *runtime,
                             const struct tu_wddm_adapter_info *identity,
                             const struct mwd_callbacks *callbacks, void *owner,
                             struct tu_wddm_device *device,
-                            struct tu_wddm_context *context)
+                            struct tu_wddm_context *context, uint32_t features)
 {
-   if (!runtime || !identity || !device || !context || !owner || !mwd_callbacks_valid(callbacks))
+   const uint32_t version = mwd_callbacks_version(callbacks);
+   if (!runtime || !identity || !device || !context || !owner || !version ||
+       !mwd_native_surface_features_valid(version, features))
       return false;
    memset(device, 0, sizeof(*device));
    memset(context, 0, sizeof(*context));
-   device->callbacks = *callbacks; device->runtime_owner = owner;
+   if (!mwd_callbacks_copy(&device->callbacks, &device->callbacks_v2, callbacks))
+      return false;
+   device->runtime_owner = owner;
+   device->native_surfaces = version == MWD_RUNTIME_ABI_VERSION ||
+      (features & MWD_SUPPORT_NATIVE_SURFACE);
    device->adapter.runtime = runtime; device->adapter.luid = identity->luid;
    device->adapter.private_info = identity->private_info;
    context->device = device;
@@ -1515,11 +1521,15 @@ tu_wddm_shared_allocation(struct tu_wddm_context *context, const mwd_allocation 
 {
    if (!reply->token || !reply->handle || reply->size < size || !reply->size ||
        reply->size > UINT32_MAX || reply->size % 4096 || reply->address % 4096 ||
-       reply->generation != context->info.ResetGeneration || (reply->flags & ~14u) || !(reply->flags & 4u) ||
+       reply->generation != context->info.ResetGeneration ||
+       (reply->flags & ~(14u | MWD_ALLOCATION_NATIVE_SURFACE)) || !(reply->flags & 4u) ||
+       ((reply->flags & MWD_ALLOCATION_NATIVE_SURFACE) &&
+        (!context->device->native_surfaces || reply->flags != (4u | MWD_ALLOCATION_NATIVE_SURFACE))) ||
        reply->address < context->info.VaStart || reply->size > context->info.VaSize ||
        reply->address > context->info.VaStart + context->info.VaSize - reply->size)
       return false;
    allocation->context = context; allocation->runtime_token = reply->token;
+   allocation->imported = (reply->flags & MWD_ALLOCATION_NATIVE_SURFACE) != 0;
    allocation->handle = reply->handle; allocation->vma_size = reply->size;
    auto *info = &allocation->private_info;
    tu_wddm_init_header(&info->Header, tu_wddm_sizeof<VIOGPU_WDDM_ALLOCATION_INFO>());
@@ -2021,31 +2031,76 @@ tu_wddm_context_render(struct tu_wddm_context *context,
                        const void *command_stream,
                        uint32_t command_stream_size,
                        const struct tu_wddm_render_reference *references,
-                       uint32_t reference_count)
+                       uint32_t reference_count,
+                       const struct tu_wddm_render_reference *imports,
+                       uint32_t import_count, void *runtime_queue)
 {
    if (tu_wddm_shared_context(context)) {
       uint32_t fence = 0;
       if (!command_stream || command_stream_size > TU_WDDM_MAX_RENDER_COMMAND_SIZE ||
           !references || !reference_count || reference_count > TU_WDDM_MAX_RENDER_ALLOCATIONS ||
+          import_count > 256 || import_count > TU_WDDM_MAX_RENDER_ALLOCATIONS - reference_count ||
+          (import_count && !imports) ||
           uint64_t(command_stream_size) + sizeof(VIOGPU_WDDM_RENDER_COMMAND) +
-             uint64_t(reference_count) * sizeof(VIOGPU_WDDM_ALLOCATION_REFERENCE) > TU_WDDM_MAX_RENDER_COMMAND_SIZE ||
+             uint64_t(reference_count) * sizeof(VIOGPU_WDDM_ALLOCATION_REFERENCE) +
+             uint64_t(import_count) * 40 > TU_WDDM_MAX_RENDER_COMMAND_SIZE ||
           !tu_wddm_context_get_info(context) || !tu_wddm_device_execution_active(context->device)) return false;
       mwd_reference shared[TU_WDDM_MAX_RENDER_ALLOCATIONS] = {};
       for (uint32_t i = 0; i < reference_count; ++i) {
+         if (references[i].allocation && references[i].allocation->imported) return false;
          if (!tu_wddm_render_reference_valid(context, &references[i], command_stream_size) ||
              !references[i].allocation->runtime_token) return false;
          shared[i] = {references[i].allocation->runtime_token, references[i].allocation_offset,
                       references[i].length, references[i].flags, references[i].patch_offset};
       }
+      for (uint32_t i = 0; i < import_count; ++i) {
+         const auto &ref = imports[i];
+         const auto *allocation = ref.allocation;
+         if (!allocation || !allocation->imported || !allocation->runtime_token ||
+             !allocation->handle || allocation->context != context ||
+             allocation->private_info.ExpectedResetGeneration != context->info.ResetGeneration ||
+             allocation->private_info.ContextId != context->info.ContextId ||
+             allocation->private_info.Flags != (4u | MWD_ALLOCATION_NATIVE_SURFACE) ||
+             ref.allocation_offset || ref.length != allocation->private_info.Size ||
+             !ref.flags || (ref.flags & ~3u) || ref.patch_offset != MWD_NATIVE_SURFACE_REFERENCE)
+            return false;
+         for (uint32_t j = 0; j < reference_count + i; ++j) {
+            const auto *other = j < reference_count ? references[j].allocation : imports[j - reference_count].allocation;
+            /* A native BO survives individual runtime opens. Its cached
+             * first handle may have retired and been reused by a different
+             * resource. The stable token identifies this physical import;
+             * RuntimeGpu selects and validates live handles at submission. */
+            if (other->runtime_token == allocation->runtime_token)
+               return false;
+         }
+         shared[reference_count + i] = {allocation->runtime_token, 0, ref.length,
+                                        ref.flags, MWD_NATIVE_SURFACE_REFERENCE};
+      }
       if (!tu_wddm_render_references_unique(references, reference_count) ||
           !tu_wddm_native_submit_valid(command_stream, command_stream_size, references, reference_count,
                                        context->info.SubmitQueueId, &fence) ||
           (context->last_submitted_fence && !tu_wddm_fence_after(fence, context->last_submitted_fence))) return false;
-      if (context->device->callbacks.submit(context->device->runtime_owner, command_stream,
-                                             command_stream_size, shared, reference_count) < 0) return false;
+      auto *device = context->device;
+      int32_t status;
+      if (device->callbacks.version == MWD_RUNTIME_ABI_VERSION_2) {
+         /* Images remain opt-in: an older ABI2 heap provider must never see
+          * the native surface token/sentinel protocol. */
+         if (import_count && !device->native_surfaces) return false;
+         status = runtime_queue ?
+            device->callbacks_v2.submit_queue(device->runtime_owner, runtime_queue, fence,
+               command_stream, command_stream_size, shared, reference_count + import_count) :
+            device->callbacks_v2.submit(device->runtime_owner, fence,
+               command_stream, command_stream_size, shared, reference_count + import_count);
+      } else {
+         if (runtime_queue) return false;
+         status = device->callbacks.submit(device->runtime_owner, command_stream,
+            command_stream_size, shared, reference_count + import_count);
+      }
+      if (status != 0) return false;
       context->last_submitted_fence = fence;
       return true;
    }
+   if (import_count || runtime_queue) return false; // Runtime imports cannot enter the independent KMT transport.
    auto rejected = [&](const char *reason) {
       tu_wddm_diag("render rejected reason=%s packet_bytes=%u references=%u",
                    reason, command_stream_size, reference_count);
@@ -2257,8 +2312,10 @@ struct tu_wddm_submit_reference {
 };
 
 struct tu_wddm_submit {
+   void *runtime_queue;
    struct util_dynarray entries;
    struct util_dynarray references;
+   struct util_dynarray imports;
    bool failed;
 };
 
@@ -2553,9 +2610,12 @@ tu_wddm_device_init(struct tu_device *dev)
    dev->wddm_bo_capacity = 0;
 
    if (dev->wddm_runtime_owner) {
+      const void *callbacks = dev->wddm_callbacks.version == MWD_RUNTIME_ABI_VERSION_2 ?
+         static_cast<const void *>(&dev->wddm_callbacks_v2) : &dev->wddm_callbacks;
       if (!tu_wddm_runtime_device_open(&instance->wddm_runtime, &physical->wddm_adapter,
-                                       &dev->wddm_callbacks, dev->wddm_runtime_owner,
-                                       &dev->wddm_device, &dev->wddm_context))
+                                       reinterpret_cast<const mwd_callbacks *>(callbacks),
+                                       dev->wddm_runtime_owner,
+                                       &dev->wddm_device, &dev->wddm_context, dev->wddm_runtime_features))
          return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "invalid runtime WDDM owner");
       dev->va_start = dev->wddm_context.info.VaStart;
       dev->va_size = dev->wddm_context.info.VaSize;
@@ -2765,6 +2825,44 @@ tu_wddm_device_check_status(struct tu_device *dev)
    return VK_SUCCESS;
 }
 
+static VkResult
+tu_wddm_runtime_submit_data_create(struct vk_queue *base, const void *pNext, void **data)
+{
+   auto *queue = list_entry(base, struct tu_queue, vk);
+   auto *device = &queue->device->wddm_device;
+   *data = NULL;
+   const mwd_submit_info *found = NULL;
+   unsigned count = 0;
+   for (auto *node = static_cast<const VkBaseInStructure *>(pNext); node; node = node->pNext) {
+      if (++count > 64)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      if (static_cast<int32_t>(node->sType) != MWD_STYPE_SUBMIT)
+         continue;
+      if (found)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      found = reinterpret_cast<const mwd_submit_info *>(node);
+   }
+   if (!found)
+      return VK_SUCCESS; /* Device initialization work uses the owner context. */
+   /* A callback may reenter caller code; never reread its pNext storage. */
+   void *token = found->queue;
+   if (device->callbacks.version != MWD_RUNTIME_ABI_VERSION_2 ||
+       found->owner != device->runtime_owner || !token ||
+       device->callbacks_v2.queue_retain(device->runtime_owner, token) < 0)
+      return VK_ERROR_DEVICE_LOST;
+   *data = token;
+   return VK_SUCCESS;
+}
+
+static void
+tu_wddm_runtime_submit_data_destroy(struct vk_queue *base, void *data)
+{
+   auto *queue = list_entry(base, struct tu_queue, vk);
+   auto *device = &queue->device->wddm_device;
+   if (device->callbacks_v2.queue_release(device->runtime_owner, data) < 0)
+      vk_device_set_lost(&queue->device->vk, "runtime queue release failed");
+}
+
 static int
 tu_wddm_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 {
@@ -2774,6 +2872,11 @@ tu_wddm_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
        dev->wddm_context.info.SubmitQueueId == 0)
       return -EINVAL;
    queue->msm_queue_id = dev->wddm_context.info.SubmitQueueId;
+   if (dev->wddm_runtime_owner && dev->wddm_device.callbacks.version == MWD_RUNTIME_ABI_VERSION_2) {
+      queue->vk.driver_create_submit_data = tu_wddm_runtime_submit_data_create;
+      queue->vk.driver_destroy_submit_data = tu_wddm_runtime_submit_data_destroy;
+      queue->vk.driver_submit_sync = true;
+   }
    return 0;
 }
 
@@ -3271,7 +3374,14 @@ tu_wddm_submit_add_reference(struct tu_device *device,
       return false;
    }
 
-   util_dynarray_foreach(&submit->references, struct tu_wddm_submit_reference, ref) {
+   const bool imported = bo->wddm_allocation->imported;
+   if (imported && bo->wddm_allocation->private_info.ExpectedResetGeneration !=
+                      device->wddm_context.info.ResetGeneration) {
+      submit->failed = true;
+      return false;
+   }
+   struct util_dynarray *references = imported ? &submit->imports : &submit->references;
+   util_dynarray_foreach(references, struct tu_wddm_submit_reference, ref) {
       if (ref->bo == bo) {
          ref->access |= access;
          return true;
@@ -3279,15 +3389,15 @@ tu_wddm_submit_add_reference(struct tu_device *device,
    }
 
    const uint32_t reference_count = util_dynarray_num_elements(
-      &submit->references, struct tu_wddm_submit_reference);
-   if (reference_count >= TU_WDDM_MAX_SUBMIT_REFERENCES) {
+      references, struct tu_wddm_submit_reference);
+   if (reference_count >= (imported ? 256u : uint32_t(TU_WDDM_MAX_SUBMIT_REFERENCES))) {
       tu_wddm_diag("submit reference failed reason=capacity count=%u", reference_count);
       submit->failed = true;
       return false;
    }
 
    struct tu_wddm_submit_reference *ref = (struct tu_wddm_submit_reference *)
-      util_dynarray_grow(&submit->references, struct tu_wddm_submit_reference, 1);
+      util_dynarray_grow(references, struct tu_wddm_submit_reference, 1);
    if (ref == NULL) {
       tu_wddm_diag("submit reference failed reason=allocation count=%u", reference_count);
       submit->failed = true;
@@ -3307,7 +3417,15 @@ tu_wddm_submit_create(struct tu_device *device)
       return NULL;
    util_dynarray_init(&submit->entries, NULL);
    util_dynarray_init(&submit->references, NULL);
+   util_dynarray_init(&submit->imports, NULL);
    return submit;
+}
+
+static void
+tu_wddm_submit_set_driver_data(struct tu_device *device, void *_submit, void *data)
+{
+   (void) device;
+   static_cast<struct tu_wddm_submit *>(_submit)->runtime_queue = data;
 }
 
 static void
@@ -3318,6 +3436,7 @@ tu_wddm_submit_finish(struct tu_device *device, void *_submit)
       return;
    util_dynarray_fini(&submit->entries);
    util_dynarray_fini(&submit->references);
+   util_dynarray_fini(&submit->imports);
    vk_free(&device->vk.alloc, submit);
 }
 
@@ -3403,7 +3522,7 @@ tu_wddm_submit_add_live_bos(struct tu_device *device,
    mtx_lock(&device->bo_mutex);
    for (uint32_t i = 0; i < device->wddm_bo_count && !submit->failed; i++) {
       struct tu_bo *bo = device->wddm_bos[i];
-      if (!tu_wddm_bo_valid_for_device(device, bo))
+      if (!tu_wddm_bo_valid_for_device(device, bo) || bo->wddm_allocation->imported)
          continue;
       const uint32_t access = bo->gpu_read_only
                                  ? TU_SUBMIT_BO_ACCESS_READ
@@ -3546,9 +3665,22 @@ tu_wddm_submit_render(struct tu_queue *queue, struct tu_wddm_submit *submit,
              sizeof(command));
    }
 
+   const uint32_t import_count = util_dynarray_num_elements(
+      &submit->imports, struct tu_wddm_submit_reference);
+   struct tu_wddm_render_reference imports[256] = {};
+   if (import_count > ARRAY_SIZE(imports)) {
+      vk_free(&device->vk.alloc, render_refs);
+      vk_free(&device->vk.alloc, packet);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   for (uint32_t i = 0; i < import_count; ++i) {
+      const auto *ref = util_dynarray_element(&submit->imports, struct tu_wddm_submit_reference, i);
+      imports[i] = {ref->bo->wddm_allocation, ref->access, 0,
+                    ref->bo->wddm_allocation->private_info.Size, MWD_NATIVE_SURFACE_REFERENCE};
+   }
    bool rendered = tu_wddm_context_render(&device->wddm_context, packet,
                                           packet_size, render_refs,
-                                          reference_count);
+                                          reference_count, imports, import_count, submit->runtime_queue);
    vk_free(&device->vk.alloc, render_refs);
    vk_free(&device->vk.alloc, packet);
    return rendered ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
@@ -3820,6 +3952,7 @@ static const struct tu_knl wddm_knl_funcs = {
    .bo_get_metadata = tu_wddm_bo_get_metadata,
    .max_submit_entries = TU_WDDM_MAX_SUBMIT_COMMANDS,
    .submit_create = tu_wddm_submit_create,
+   .submit_set_driver_data = tu_wddm_submit_set_driver_data,
    .submit_finish = tu_wddm_submit_finish,
    .submit_add_entries = tu_wddm_submit_add_entries,
    .submit_add_bos = tu_wddm_submit_add_bos,

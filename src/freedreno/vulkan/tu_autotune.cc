@@ -557,6 +557,11 @@ struct tu_autotune::rp_entry {
       memset(map, 0, total_size);
    }
 
+   bool is_allocated() const
+   {
+      return map != nullptr;
+   }
+
    rp_gpu_data &get_gpu_data()
    {
       assert(map);
@@ -1505,8 +1510,13 @@ tu_autotune::process_entries()
 
       process_batch_preempt_data(*batch);
 
-      for (auto &entry : batch->entries)
-         entry->history->process(*entry, *this);
+      for (auto &entry : batch->entries) {
+         /* Selection can create an entry before its renderpass is emitted,
+          * and profiling BO allocation may fail. Neither has GPU samples to
+          * consume; keep the valid entries and normal batch retirement. */
+         if (entry->is_allocated())
+            entry->history->process(*entry, *this);
+      }
 
       batch->mark_inactive();
       active_batches.pop_front();
@@ -1978,13 +1988,17 @@ tu_autotune::begin_renderpass(
    assert(!sysmem || tile_count == 0);
 
    rp_ctx->allocate(sysmem, tile_count);
+   /* Profiling is optional. Never emit a write to an invalid BO after an
+    * allocation failure, or allow the later end/tile hooks to do so. */
+   if (!rp_ctx->is_allocated())
+      return;
    rp_ctx->emit_rp_start(cmd, cs);
 }
 
 void
 tu_autotune::end_renderpass(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx)
 {
-   if (!rp_ctx)
+   if (!rp_ctx || !rp_ctx->is_allocated())
       return;
 
    rp_ctx->emit_rp_end(cmd, cs);
@@ -1995,7 +2009,7 @@ tu_autotune::end_renderpass(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_
 void
 tu_autotune::begin_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx, uint32_t tile_idx)
 {
-   if (!rp_ctx)
+   if (!rp_ctx || !rp_ctx->is_allocated())
       return;
 
    rp_ctx->emit_tile_start(cmd, cs, tile_idx);
@@ -2004,7 +2018,7 @@ tu_autotune::begin_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp
 void
 tu_autotune::end_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx, uint32_t tile_idx)
 {
-   if (!rp_ctx)
+   if (!rp_ctx || !rp_ctx->is_allocated())
       return;
 
    rp_ctx->emit_tile_end(cmd, cs, tile_idx);

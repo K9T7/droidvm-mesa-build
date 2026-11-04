@@ -8,6 +8,7 @@
  */
 
 #include "tu_device.h"
+#include "mesa_wddm_memory_profile.h"
 #include "tu_wddm_startup_perf.h"
 #include <errno.h>
 
@@ -395,7 +396,9 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_host_image_copy = true,
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
-      .EXT_image_drm_format_modifier = !is_wddm(device->instance),
+      /* Explicit linear layouts are also used by Native AHB runtime imports;
+       * the modifier extension does not require a Linux external handle. */
+      .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
       .EXT_image_view_min_lod = true,
       .EXT_index_type_uint8 = true,
@@ -1860,6 +1863,15 @@ tu_physical_device_init(struct tu_physical_device *device,
       device->memory.type_count++;
    }
 
+#ifdef TU_HAS_WDDM
+   /* Imported Native AHBs have no guest CPU mapping. Keep the existing UMA
+    * type indices stable and expose a device-only type for those imports,
+    * rather than misrepresenting them as HOST_VISIBLE memory. */
+   if (is_wddm(instance))
+      device->memory.types[device->memory.type_count++] =
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#endif
+
    device->memory.non_lazy_type_count = device->memory.type_count;
    if (device->has_lazy_bos) {
       device->memory.types[device->memory.type_count] =
@@ -2257,6 +2269,37 @@ tu_get_budget_memory(struct tu_physical_device *physical_device)
                                                      heap_used);
 }
 
+static void
+tu_get_owned_memory_profile(struct tu_physical_device *physical,
+                            struct mwd_memory_profile_v1 *output)
+{
+   struct mwd_memory_profile_v1 reply = {};
+   reply.sType = output->sType;
+   reply.pNext = output->pNext;
+#ifdef TU_HAS_WDDM
+   const struct tu_wddm_adapter_info *identity = &physical->wddm_adapter;
+   const VIOGPU_WDDM_ADAPTER_INFO *info = &identity->private_info;
+   if (is_wddm(physical->instance) &&
+       (identity->luid.LowPart || identity->luid.HighPart) &&
+       tu_wddm_validate_adapter_info(info) &&
+       physical->has_cached_coherent_memory == !!info->HasCachedCoherentMemory) {
+      reply.magic = MWD_MEMORY_PROFILE_MAGIC;
+      reply.version = MWD_MEMORY_PROFILE_VERSION;
+      reply.size = sizeof(reply);
+      reply.profile = MWD_MEMORY_PROFILE_OWNED_RUNTIME2;
+      memcpy(reply.luid, &identity->luid, sizeof(reply.luid));
+      reply.reset_generation = info->ResetGeneration;
+      reply.known_mask = MWD_MEMORY_KNOWN_MASK;
+      /* Describes the ordinary ABI2 retained-token path, without native
+       * surfaces. This does not claim that an arbitrary callback owns RAM,
+       * nor that a VkDevice has been created. Identity is an enum snapshot. */
+      reply.value_mask = MWD_MEMORY_RETAINS_OWNED_BACKING |
+         (info->HasCachedCoherentMemory ? MWD_MEMORY_CACHED_COHERENT_AVAILABLE : 0);
+   }
+#endif
+   *output = reply;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
                                       VkPhysicalDeviceMemoryProperties2 *props2)
@@ -2279,6 +2322,9 @@ tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
    vk_foreach_struct(ext, props2->pNext)
    {
       switch (ext->sType) {
+      case (VkStructureType) MWD_STYPE_MEMORY_PROFILE_V1:
+         tu_get_owned_memory_profile(physical_device, (struct mwd_memory_profile_v1 *) ext);
+         break;
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *memory_budget_props =
             (VkPhysicalDeviceMemoryBudgetPropertiesEXT *) ext;
@@ -2941,15 +2987,24 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    bool autotune_disable_preempt_optimize = false;
 #ifdef TU_HAS_WDDM
    const mwd_device_create_info *runtime_info = NULL;
+   const mwd_native_surface_device_info *native_surface_info = NULL;
    vk_foreach_struct_const(ext, pCreateInfo->pNext) {
       if (ext->sType == MWD_STYPE_DEVICE) {
          if (runtime_info || !is_wddm(physical_device->instance))
             return VK_ERROR_INITIALIZATION_FAILED;
          runtime_info = reinterpret_cast<const mwd_device_create_info *>(ext);
-         if (!runtime_info->owner || !mwd_callbacks_valid(runtime_info->callbacks))
+         if (!runtime_info->owner || !mwd_callbacks_version(runtime_info->callbacks))
             return VK_ERROR_INITIALIZATION_FAILED;
       }
+      if (ext->sType == MWD_STYPE_NATIVE_SURFACE_DEVICE_V2) {
+         if (native_surface_info || !is_wddm(physical_device->instance))
+            return VK_ERROR_INITIALIZATION_FAILED;
+         native_surface_info = reinterpret_cast<const mwd_native_surface_device_info *>(ext);
+      }
    }
+   if (native_surface_info && (!runtime_info || !mwd_native_surface_device_valid(native_surface_info,
+         mwd_callbacks_version(runtime_info->callbacks), runtime_info->owner)))
+      return VK_ERROR_INITIALIZATION_FAILED;
 #endif
 
    vk_foreach_struct_const (ext, pCreateInfo->pNext) {
@@ -3021,8 +3076,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->va_size = physical_device->va_size;
 #ifdef TU_HAS_WDDM
    if (runtime_info) {
-      device->wddm_callbacks = *runtime_info->callbacks;
+      /* Retain the exact versioned table: ABI2 has a distinct submit signature
+       * and is larger than the common ABI1 prefix. */
+      mwd_callbacks_copy(&device->wddm_callbacks, &device->wddm_callbacks_v2,
+                         runtime_info->callbacks);
       device->wddm_runtime_owner = runtime_info->owner;
+      device->wddm_runtime_features = native_surface_info ? native_surface_info->flags : 0;
    }
 #endif
 
@@ -3865,6 +3924,9 @@ static void
 _tu_destroy_memory(struct tu_device *device,
                   struct tu_device_memory *mem)
 {
+#ifdef TU_HAS_WDDM
+   tu_wddm_pageable_unregister(device, &mem->wddm_pageable);
+#endif
    if (mem->bo) {
 #ifdef TU_HAS_WDDM
       if (mem->bo->wddm_allocation == NULL)
@@ -4161,6 +4223,10 @@ fail:
 
    tu_memory_emit_report(device, mem, pAllocateInfo, VK_SUCCESS);
 
+#ifdef TU_HAS_WDDM
+   tu_wddm_pageable_register(device, &mem->wddm_pageable, MWD_PAGEABLE_MEMORY,
+                            (uint64_t)tu_device_memory_to_handle(mem), mem->bo, false);
+#endif
    *pMem = tu_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -4174,13 +4240,22 @@ tu_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
    vk_common_GetPhysicalDeviceProperties2(physicalDevice, properties);
    VK_FROM_HANDLE(tu_physical_device, physical, physicalDevice);
    vk_foreach_struct(ext, properties->pNext) {
-      if (ext->sType == MWD_STYPE_SUPPORT) {
-         auto *reply = reinterpret_cast<mwd_support *>(ext);
+      if (ext->sType == MWD_STYPE_PAGEABLE_SUPPORT) {
+         auto *reply = reinterpret_cast<mwd_pageable_support *>(ext);
          reply->magic = reply->version = reply->size = reply->flags = 0;
+         reply->acquire = NULL;
          if (is_wddm(physical->instance)) {
-            reply->magic = MWD_RUNTIME_MAGIC; reply->version = MWD_RUNTIME_ABI_VERSION;
-            reply->size = sizeof(mwd_callbacks); reply->flags = 1;
+            reply->magic = MWD_PAGEABLE_MAGIC;
+            reply->version = MWD_PAGEABLE_VERSION;
+            reply->size = sizeof(*reply);
+            reply->acquire = tu_wddm_pageable_acquire;
          }
+      }
+      if (ext->sType == MWD_STYPE_SUPPORT || ext->sType == MWD_STYPE_SUPPORT_V2 ||
+          ext->sType == MWD_STYPE_NATIVE_SURFACE_SUPPORT_V2 ||
+          ext->sType == MWD_STYPE_NATIVE_PRESENT_SUPPORT_V2) {
+         auto *reply = reinterpret_cast<mwd_support *>(ext);
+         mwd_support_query(reply, is_wddm(physical->instance));
       }
    }
 }

@@ -2213,7 +2213,8 @@ test_wddm2_residency_contract()
 struct shared_fixture {
    mwd_context_info context = {};
    mwd_allocation allocation = {};
-   unsigned creates = 0, refs = 0, maps = 0, submits = 0;
+   unsigned creates = 0, refs = 0, maps = 0, submits = 0, owner_submits = 0, routed_submits = 0;
+   bool expect_native_image = false;
    int32_t status = 0, allocate_status = 0, release_status = 0, unmap_status = 0;
    uint64_t expected_alignment = 4096;
    bool null_map = false, zero_map_handle = false;
@@ -2261,14 +2262,35 @@ int32_t MWD_CALL shared_unmap(void *owner, void *token) {
 int32_t MWD_CALL shared_submit(void *owner, const void *stream, uint32_t size,
                               const mwd_reference *refs, uint32_t count) {
    auto *f = static_cast<shared_fixture *>(owner);
-   CHECK(stream && size == sizeof(test_msm_submit_one_bo) && count == 1);
+   CHECK(stream && size == sizeof(test_msm_submit_one_bo) && count == (f->expect_native_image ? 2u : 1u));
+   if (f->expect_native_image && count == 2) {
+      CHECK(refs[1].token == f->memory && refs[1].offset == 0 && refs[1].length == 65536);
+      CHECK(refs[1].flags == 3 && refs[1].patch_offset == MWD_NATIVE_SURFACE_REFERENCE);
+   }
    CHECK(refs[0].token == &f->allocation && refs[0].patch_offset == 44 && refs[0].length == 65536);
    ++f->submits;
    return 0;
 }
+int32_t MWD_CALL shared_submit_v2(void *owner, uint32_t fence, const void *stream, uint32_t size,
+                                  const mwd_reference *refs, uint32_t count) {
+   auto *f = static_cast<shared_fixture *>(owner);
+   CHECK(stream && fence == static_cast<const test_msm_submit_one_bo *>(stream)->request.fence);
+   ++f->owner_submits;
+   return shared_submit(owner, stream, size, refs, count);
+}
+int32_t MWD_CALL shared_queue_retain(void *owner, void *queue) { return owner == queue ? 0 : -1; }
+int32_t MWD_CALL shared_queue_release(void *owner, void *queue) { return owner == queue ? 0 : -1; }
+int32_t MWD_CALL shared_submit_queue(void *owner, void *queue, uint32_t fence, const void *stream,
+                                     uint32_t size, const mwd_reference *refs, uint32_t count) {
+   if (owner != queue) return -1;
+   auto *f = static_cast<shared_fixture *>(owner);
+   CHECK(stream && fence == static_cast<const test_msm_submit_one_bo *>(stream)->request.fence);
+   ++f->routed_submits;
+   return shared_submit(owner, stream, size, refs, count);
+}
 int32_t MWD_CALL shared_completed(void *, uint32_t *fence) { *fence = 7; return 0; }
 int32_t MWD_CALL shared_status(void *owner) { return static_cast<shared_fixture *>(owner)->status; }
-void test_shared_runtime() {
+void test_shared_runtime(bool abi2, bool native_surfaces = false) {
    shared_fixture f;
    tu_wddm_runtime runtime = {}; // No KMT dispatch: any accidental direct call fails this fixture.
    tu_wddm_adapter_info identity = {};
@@ -2282,9 +2304,21 @@ void test_shared_runtime() {
    mwd_callbacks callbacks = {MWD_RUNTIME_MAGIC, MWD_RUNTIME_ABI_VERSION, sizeof(mwd_callbacks), 0,
       shared_context, shared_allocate, shared_retain, shared_release, shared_map, shared_unmap,
       shared_submit, shared_completed, shared_status};
+   mwd_callbacks_v2 callbacks2 = {MWD_RUNTIME_MAGIC, MWD_RUNTIME_ABI_VERSION_2, sizeof(mwd_callbacks_v2), 0,
+      shared_context, shared_allocate, shared_retain, shared_release, shared_map, shared_unmap,
+      shared_submit_v2, shared_completed, shared_status, shared_queue_retain, shared_queue_release, shared_submit_queue};
+   auto *selected = abi2 ? reinterpret_cast<const mwd_callbacks *>(&callbacks2) : &callbacks;
    tu_wddm_device device = {};
    tu_wddm_context context = {};
-   CHECK(tu_wddm_runtime_device_open(&runtime, &identity, &callbacks, &f, &device, &context));
+   for (uint32_t bad_features : {1u, 3u, UINT32_MAX})
+      CHECK(!tu_wddm_runtime_device_open(&runtime, &identity, selected, &f, &device, &context, bad_features));
+   if (!abi2)
+      CHECK(!tu_wddm_runtime_device_open(&runtime, &identity, selected, &f, &device, &context, MWD_SUPPORT_NATIVE_SURFACE));
+   CHECK(tu_wddm_runtime_device_open(&runtime, &identity, selected, &f, &device, &context,
+      native_surfaces ? MWD_SUPPORT_NATIVE_SURFACE : 0));
+   CHECK(device.native_surfaces == (!abi2 || native_surfaces));
+   CHECK(device.callbacks.version == (abi2 ? 2u : 1u));
+   CHECK((device.callbacks.submit == nullptr) == abi2);
    CHECK(!device.handle && !context.handle && context.info.ContextId == kContextId);
    tu_wddm_allocation a = {}, imported = {};
    tu_wddm_allocation_desc desc = {};
@@ -2301,13 +2335,63 @@ void test_shared_runtime() {
    CHECK(tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1));
    CHECK(f.submits == 1);
    CHECK(!tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1)); // Duplicate fence.
-   ++submit.request.fence; f.status = -1;
-   CHECK(!tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1) && f.submits == 1);
+   ++submit.request.fence;
+   CHECK(!tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1, nullptr, 0, &device));
+   CHECK(f.submits == 1 && context.last_submitted_fence + 1 == submit.request.fence);
+   if (abi2) {
+      CHECK(tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1, nullptr, 0, &f));
+      CHECK(f.submits == 2 && f.owner_submits == 1 && f.routed_submits == 1);
+      ++submit.request.fence;
+   }
+   // Preserve ABI1 and the default ABI2 rejection, then exercise both typed
+   // callback routes with an explicitly opted-in ABI2 image provider.
+   auto native_image = imported;
+   native_image.imported = true; native_image.runtime_token = f.memory;
+   native_image.private_info.Flags = 4u | MWD_ALLOCATION_NATIVE_SURFACE;
+   tu_wddm_render_reference image_ref = {&native_image, 3, 0, 65536, MWD_NATIVE_SURFACE_REFERENCE};
+   f.expect_native_image = true;
+   const unsigned before_image = f.submits;
+   CHECK(tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1, &image_ref, 1) == (!abi2 || native_surfaces));
+   if (!abi2 || native_surfaces) ++submit.request.fence;
+   if (native_surfaces) {
+      CHECK(f.owner_submits == 2 && f.routed_submits == 1);
+      CHECK(!tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1, &image_ref, 1, &device));
+      CHECK(context.last_submitted_fence + 1 == submit.request.fence);
+      CHECK(tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1, &image_ref, 1, &f));
+      CHECK(f.owner_submits == 2 && f.routed_submits == 2);
+      ++submit.request.fence;
+      const auto valid = image_ref;
+      for (unsigned bad = 0; bad < 6; ++bad) {
+         image_ref = valid;
+         if (bad == 0) image_ref.patch_offset = 44;
+         if (bad == 1) image_ref.length -= 4096;
+         if (bad == 2) image_ref.allocation_offset = 4096;
+         if (bad == 3) image_ref.flags = 4;
+         if (bad == 4) image_ref.flags = 0;
+         if (bad == 5) image_ref.allocation = &imported;
+         CHECK(!tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1, &image_ref, 1, &f));
+      }
+      image_ref = valid;
+      CHECK(context.last_submitted_fence + 1 == submit.request.fence);
+   }
+   f.expect_native_image = false;
+   CHECK(f.submits == before_image + (native_surfaces ? 2u : abi2 ? 0u : 1u));
+   const unsigned after_image = f.submits;
+   f.status = -1;
+   CHECK(!tu_wddm_context_render(&context, &submit, sizeof(submit), &ref, 1) && f.submits == after_image);
    f.status = 0; ++f.context.generation;
    CHECK(!tu_wddm_context_get_info(&context));
    --f.context.generation;
    CHECK(tu_wddm_allocation_destroy(&a) && f.refs == 1);
    CHECK(tu_wddm_allocation_destroy(&imported) && f.refs == 0);
+   f.allocation.flags = 4u | MWD_ALLOCATION_NATIVE_SURFACE;
+   CHECK(tu_wddm_allocation_import(&context, &f.allocation, 65536, &imported) == (!abi2 || native_surfaces));
+   if (!abi2 || native_surfaces) {
+      CHECK(imported.imported && f.refs == 1);
+      CHECK(tu_wddm_allocation_destroy(&imported));
+   }
+   CHECK(!f.refs);
+   f.allocation.flags = 6;
    desc.alignment = f.expected_alignment = 65536;
    CHECK(tu_wddm_allocation_create(&context, &desc, &a) && f.refs == 1);
    CHECK(a.private_info.Alignment == 65536 && !(a.private_info.RequestedIova % 65536));
@@ -2379,7 +2463,9 @@ int
 main()
 {
    test_priority_contract();
-   test_shared_runtime();
+   test_shared_runtime(false);
+   test_shared_runtime(true);
+   test_shared_runtime(true, true);
    test_context_info_contract();
    test_device_luid_contract();
    test_kmt_adapter_enumeration();

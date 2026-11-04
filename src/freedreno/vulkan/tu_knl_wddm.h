@@ -16,7 +16,7 @@
 
 #include "tu_wddm_abi.h"
 #include "tu_wddm_dispatch.h"
-#include "mesa_wddm_runtime.h"
+#include "mesa_wddm_runtime_v2.h"
 #include "tu_wddm_residency.h"
 
 #ifdef __cplusplus
@@ -47,7 +47,9 @@ struct tu_wddm_adapter {
 
 struct tu_wddm_device {
    struct mwd_callbacks callbacks;
+   struct mwd_callbacks_v2 callbacks_v2;
    void *runtime_owner;
+   bool native_surfaces;
    struct tu_wddm_adapter adapter;
    D3DKMT_HANDLE handle;
    void *command_buffer;
@@ -116,6 +118,8 @@ struct tu_wddm_allocation_desc {
 
 struct tu_wddm_allocation {
    void *runtime_token;
+   /* Borrowed Native AHB runtime token: submit only actual image accesses. */
+   bool imported;
    struct tu_wddm_context *context;
    D3DKMT_HANDLE handle;
    VIOGPU_WDDM_ALLOCATION_INFO private_info;
@@ -207,7 +211,7 @@ bool tu_wddm_runtime_device_open(struct tu_wddm_runtime *runtime,
                                 const struct tu_wddm_adapter_info *identity,
                                 const struct mwd_callbacks *callbacks, void *owner,
                                 struct tu_wddm_device *device,
-                                struct tu_wddm_context *context);
+                                struct tu_wddm_context *context, uint32_t features = 0);
 bool tu_wddm_allocation_import(struct tu_wddm_context *context, void *token,
                                uint64_t size, struct tu_wddm_allocation *allocation);
 bool tu_wddm_device_close(struct tu_wddm_device *device);
@@ -265,7 +269,9 @@ bool tu_wddm_context_render(struct tu_wddm_context *context,
                             const void *command_stream,
                             uint32_t command_stream_size,
                             const struct tu_wddm_render_reference *references,
-                            uint32_t reference_count);
+                            uint32_t reference_count,
+                            const struct tu_wddm_render_reference *imports = NULL,
+                            uint32_t import_count = 0, void *runtime_queue = NULL);
 
 #ifdef __cplusplus
 }

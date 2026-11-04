@@ -155,7 +155,7 @@ endif
 
 if freedreno_kmds.contains('wddm')
   tu_flags += '-DTU_HAS_WDDM'
-  libtu_files += files('tu_wddm_dispatch.cc', 'tu_knl_wddm.cc')
+  libtu_files += files('tu_wddm_dispatch.cc', 'tu_knl_wddm.cc', 'tu_wddm_pageable.cc')
 endif
 
 tu_build_id = get_option('tu-build-id')
@@ -211,6 +211,7 @@ endif
 libvulkan_freedreno = shared_library(
   windows_private_gl_arch != '' ? 'viogpu_gl_vk_' + windows_private_gl_arch : 'vulkan_freedreno',
   [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+  kwargs : windows_private_gl_arch != '' ? {'name_prefix': ''} : {},
   vs_module_defs : vulkan_api_def,
   include_directories : libtu_includes,
   link_with : [
