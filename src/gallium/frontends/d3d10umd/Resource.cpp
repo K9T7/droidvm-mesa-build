@@ -221,13 +221,27 @@ TransferSharedResource(Device *device, Resource *resource, bool publish)
                lock_hr = E_FAIL;
             } else {
                const size_t row_bytes = (size_t)texture->width0 * 4;
-               for (unsigned y = 0; y < texture->height0; ++y) {
-                  void *gpu = (char *)pixels + (size_t)y * transfer_stride;
-                  void *shared = (char *)lock.pData + (size_t)y * resource->shared_pitch;
+               /* Shared allocations are created at width * 4, and the common
+                * map path returns the same tight stride. Collapse that case to
+                * one copy while retaining the row-wise path for any padded or
+                * otherwise mismatched stride. */
+               const bool tight = transfer_stride == resource->shared_pitch &&
+                                  row_bytes == resource->shared_pitch;
+               if (tight) {
+                  const size_t bytes = row_bytes * texture->height0;
                   if (publish)
-                     memcpy(shared, gpu, row_bytes);
+                     memcpy(lock.pData, pixels, bytes);
                   else
-                     memcpy(gpu, shared, row_bytes);
+                     memcpy(pixels, lock.pData, bytes);
+               } else {
+                  for (unsigned y = 0; y < texture->height0; ++y) {
+                     void *gpu = (char *)pixels + (size_t)y * transfer_stride;
+                     void *shared = (char *)lock.pData + (size_t)y * resource->shared_pitch;
+                     if (publish)
+                        memcpy(shared, gpu, row_bytes);
+                     else
+                        memcpy(gpu, shared, row_bytes);
+                  }
                }
             }
             D3DDDICB_UNLOCK unlock = {};
