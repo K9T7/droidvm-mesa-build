@@ -284,7 +284,7 @@ TransferSharedResource(Device *device, Resource *resource, bool publish)
          : 0;
       const LONG64 running = InterlockedAdd64(&total_usec, usec);
       const LONG n = InterlockedIncrement(&samples);
-      if ((n % 64) == 0) {
+      if (VioGpuUmdTimingEnabled() && (n % 64) == 0) {
          HANDLE log = CreateFileA("C:\\Users\\Public\\umd_timing.log",
                                   FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -301,7 +301,7 @@ TransferSharedResource(Device *device, Resource *resource, bool publish)
    }
    /* This opens, writes and closes a file on the present path, so it records
     * enough transfers to show the path working and then gets out of the way. */
-   if (transfer_sequence <= 32 || FAILED(hr)) {
+   if (FAILED(hr) || (VioGpuUmdTimingEnabled() && transfer_sequence <= 32)) {
       HANDLE log = CreateFileA("C:\\Users\\Public\\umd_shared.log",
                                FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -629,7 +629,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       pResource->scanout_primary = !optional;
       static volatile LONG primaryCount;
       const LONG sample = InterlockedIncrement(&primaryCount);
-      if (sample <= 16) {
+      if (VioGpuUmdTimingEnabled() && sample <= 16) {
          HANDLE log = CreateFileA("C:\\Users\\Public\\umd_dxgi.log", FILE_APPEND_DATA,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                                   FILE_ATTRIBUTE_NORMAL, NULL);

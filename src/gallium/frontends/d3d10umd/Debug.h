@@ -43,6 +43,9 @@ void st_debug_parse(void);
 void
 DebugPrintf(const char *format, ...);
 
+int
+VioGpuUmdTimingEnabled(void);
+
 
 void
 CheckHResult(HRESULT hr, const char *function, unsigned line);

@@ -67,6 +67,18 @@ DebugPrintf(const char *format, ...)
     }
 }
 
+int
+VioGpuUmdTimingEnabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        char value[8];
+        enabled = GetEnvironmentVariableA("VIOGPU_UMD_TIMING", value, sizeof value) > 0 &&
+                  value[0] == '1';
+    }
+    return enabled == 1;
+}
+
 
 /**
  * Produce a human readable message from HRESULT.

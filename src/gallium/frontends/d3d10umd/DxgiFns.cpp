@@ -367,7 +367,7 @@ RecordRuntimePresent(Device *device, const DXGI_DDI_ARG_PRESENT *present,
    const unsigned sample = device->runtime_present_count;
    // Bounded startup/error sampling: DWM has no console for stderr, and a
    // file write per frame would contaminate the responsiveness measurement.
-   if (sample <= 16 || (sample % 64) == 0) {
+   if (VioGpuUmdTimingEnabled() && (sample <= 16 || (sample % 64) == 0)) {
       HANDLE log = CreateFileA("C:\\Users\\Public\\umd_dxgi.log", FILE_APPEND_DATA,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, NULL);
@@ -423,7 +423,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       present.hContext = device->shared_copy_context.hContext;
       hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &present);
       const unsigned sample = device->runtime_present_count;
-      if (sample <= 16 || FAILED(hr)) {
+      if (FAILED(hr) || (VioGpuUmdTimingEnabled() && sample <= 16)) {
          fprintf(stderr, "DXGI runtime Present n=%u src=0x%x dst=0x%x flags=0x%x hr=0x%08lx\n",
                  sample, present.hSrcAllocation, present.hDstAllocation,
                  pPresentData->Flags.Value, (unsigned long)hr);
@@ -472,7 +472,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       const LONG64 tfb = InterlockedAdd64(&frontbuffer_usec, fb);
       const LONG n = InterlockedIncrement(&present_samples);
       const bool slow = f + s2 + p2 + fb >= 100000;
-      if ((n % 64) == 0 || slow) {
+      if (VioGpuUmdTimingEnabled() && ((n % 64) == 0 || slow)) {
          HANDLE log = CreateFileA("C:\\Users\\Public\\umd_timing.log",
                                   FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -838,7 +838,7 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
 
    static volatile LONG count;
    const LONG sample = InterlockedIncrement(&count);
-   if (sample <= 16 || (sample % 64) == 0) {
+   if (VioGpuUmdTimingEnabled() && (sample <= 16 || (sample % 64) == 0)) {
       fprintf(stderr, "DXGI Blt pid=%lu n=%ld src=%p dst=%p %ux%u->%ux%u flags=0x%x hr=0x%08lx\n",
               GetCurrentProcessId(), sample, src, dst, srcWidth, srcHeight,
               info.dst.box.width, info.dst.box.height, Blt->Flags.Value, (unsigned long)hr);
