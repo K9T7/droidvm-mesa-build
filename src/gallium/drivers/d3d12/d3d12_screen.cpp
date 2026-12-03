@@ -1248,7 +1248,7 @@ d3d12_query_memory_info(struct pipe_screen *pscreen, struct pipe_memory_info *in
       info->avail_device_memory = 0;
    }
    if (m.budget_nonlocal > m.usage_nonlocal) {
-      info->avail_staging_memory = static_cast<unsigned int>(CLAMP(m.budget_nonlocal - m.usage_nonlocal / 1024, 0u, UINT32_MAX));
+      info->avail_staging_memory = static_cast<unsigned int>(CLAMP((m.budget_nonlocal - m.usage_nonlocal) / 1024, 0u, UINT32_MAX));
    } else {
       info->avail_staging_memory = 0;
    }
