@@ -409,7 +409,12 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
           (pDstResource && !pDstResource->hAllocation))
          return RecordRuntimePresent(device, pPresentData, pSrcResource, pDstResource,
                                      "validate", DXGI_DDI_ERR_UNSUPPORTED, started);
-      device->pipe->flush(device->pipe, NULL, 0);
+      /* PreparePresentResource synchronizes a dirty source through its
+       * read-map before publishing it. Avoid submitting an extra empty
+       * flush on that path. Clean sources still need the flush because their
+       * refresh map is the write-side handoff. */
+      if (!pSrcResource->shared_dirty)
+         device->pipe->flush(device->pipe, NULL, 0);
       HRESULT hr = PreparePresentResource(device, pSrcResource);
       if (FAILED(hr))
          return RecordRuntimePresent(device, pPresentData, pSrcResource, pDstResource,
@@ -443,7 +448,11 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    QueryPerformanceFrequency(&presentFreq);
    QueryPerformanceCounter(&tEnter);
 
-   device->pipe->flush(device->pipe, NULL, 0);
+   /* A dirty source is synchronized by PublishSharedResource's read map.
+    * Keep the flush for clean sources, whose refresh map performs the
+    * write-side ownership handoff. */
+   if (!pSrcResource->shared_dirty)
+      device->pipe->flush(device->pipe, NULL, 0);
    QueryPerformanceCounter(&tFlush);
    HRESULT hr = pSrcResource->shared_dirty
                    ? PublishSharedResource(device, pSrcResource)
