@@ -540,7 +540,7 @@ struct tu_autotune::rp_entry {
    rp_entry(rp_entry &&) = delete;
    rp_entry &operator=(rp_entry &&) = delete;
 
-   void allocate(bool sysmem, uint32_t tile_count)
+   bool allocate(bool sysmem, uint32_t tile_count)
    {
       this->sysmem = sysmem;
       this->tile_count = tile_count;
@@ -550,11 +550,22 @@ struct tu_autotune::rp_entry {
       VkResult result = tu_suballoc_bo_alloc(&bo, &device->autotune->suballoc, total_size, alignof(rp_gpu_data));
       if (result != VK_SUCCESS) {
          mesa_loge("Failed to allocate BO for autotune rp_entry: %u", result);
-         return;
+         return false;
       }
 
       map = (uint8_t *) tu_suballoc_bo_map(&bo);
+      if (!map) {
+         tu_suballoc_bo_free(&device->autotune->suballoc, &bo);
+         mesa_loge("Failed to map BO for autotune rp_entry");
+         return false;
+      }
       memset(map, 0, total_size);
+      return true;
+   }
+
+   bool valid() const
+   {
+      return map != nullptr;
    }
 
    rp_gpu_data &get_gpu_data()
@@ -1505,8 +1516,10 @@ tu_autotune::process_entries()
 
       process_batch_preempt_data(*batch);
 
-      for (auto &entry : batch->entries)
-         entry->history->process(*entry, *this);
+      for (auto &entry : batch->entries) {
+         if (entry->valid())
+            entry->history->process(*entry, *this);
+      }
 
       batch->mark_inactive();
       active_batches.pop_front();
@@ -1977,14 +1990,15 @@ tu_autotune::begin_renderpass(
    assert(sysmem || tile_count > 0);
    assert(!sysmem || tile_count == 0);
 
-   rp_ctx->allocate(sysmem, tile_count);
+   if (!rp_ctx->allocate(sysmem, tile_count))
+      return;
    rp_ctx->emit_rp_start(cmd, cs);
 }
 
 void
 tu_autotune::end_renderpass(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx)
 {
-   if (!rp_ctx)
+   if (!rp_ctx || !rp_ctx->valid())
       return;
 
    rp_ctx->emit_rp_end(cmd, cs);
@@ -1995,7 +2009,7 @@ tu_autotune::end_renderpass(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_
 void
 tu_autotune::begin_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx, uint32_t tile_idx)
 {
-   if (!rp_ctx)
+   if (!rp_ctx || !rp_ctx->valid())
       return;
 
    rp_ctx->emit_tile_start(cmd, cs, tile_idx);
@@ -2004,7 +2018,7 @@ tu_autotune::begin_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp
 void
 tu_autotune::end_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs, rp_ctx_t rp_ctx, uint32_t tile_idx)
 {
-   if (!rp_ctx)
+   if (!rp_ctx || !rp_ctx->valid())
       return;
 
    rp_ctx->emit_tile_end(cmd, cs, tile_idx);
